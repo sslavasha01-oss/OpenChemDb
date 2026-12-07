@@ -54,26 +54,33 @@
           <input type="number" :value="modelValue[`reagent${index}_molar_mass`]" disabled>
         </div>
 
-        <div class="field-group mass-highlight" :class="{ readonly: index !== 1 }">
-          <label>Mass (g)</label>
+        <div class="field-group" :class="{ 'anchor-field': isAnchor('mass') }">
+          <label>
+            Mass (g)
+            <span v-if="isAnchor('mass')" class="anchor-badge" title="Fixed field">●</span>
+          </label>
           <input
             type="number"
             v-model.number="modelValue[`reagent${index}_mass`]"
-            :disabled="!isEditing || index !== 1"
+            :disabled="!isEditing"
             @input="$emit('update:modelValue', modelValue)"
             step="0.001"
           >
         </div>
-        <div class="field-group" :class="{ readonly: index !== 1 }">
-          <label>Moles</label>
+        <div class="field-group" :class="{ 'anchor-field': isAnchor('moles') }">
+          <label>
+            Moles
+            <span v-if="isAnchor('moles')" class="anchor-badge" title="Fixed field">●</span>
+          </label>
           <input
             type="number"
             v-model.number="modelValue[`reagent${index}_moles`]"
-            :disabled="!isEditing || index !== 1"
+            :disabled="!isEditing"
             @input="$emit('update:modelValue', modelValue)"
             step="0.0001"
           >
         </div>
+
         <div class="field-group">
           <label>Density (g/mL)</label>
           <input
@@ -101,13 +108,16 @@
           <input type="number" :value="modelValue[`reagent${index}_volume`]" disabled>
         </div>
 
-        <div class="field-group">
-          <label>Eq.</label>
+        <div class="field-group" :class="{ 'anchor-field': index !== 1 && isAnchor('molar_ekv') }">
+          <label>
+            Eq.
+            <span v-if="index !== 1 && isAnchor('molar_ekv')" class="anchor-badge" title="Fixed field">●</span>
+          </label>
           <input
             type="number"
             v-model.number="modelValue[`reagent${index}_molar_ekv`]"
             :disabled="!isEditing"
-            step="0.01"
+            step="0.001"
             @input="$emit('update:modelValue', modelValue)"
           >
         </div>
@@ -142,6 +152,14 @@ const props = defineProps({
   index: Number,
   isEditing: Boolean
 })
+
+const currentAnchor = computed(() => {
+  const saved = props.modelValue?.[`reagent${props.index}_anchor`]
+  if (saved) return saved
+  return props.index === 1 ? 'mass' : 'molar_ekv'
+})
+
+const isAnchor = (field) => currentAnchor.value === field
 
 // Вычисляемое свойство, которое гарантирует уникальность ID
 // при ЛЮБОМ изменении данных (из базы, из Кетчера, откуда угодно)
@@ -214,7 +232,7 @@ const drawSmiles = (smiles) => {
 
   emit('update:modelValue', updated);
   nextTick(() => {
-    emit('calculate');
+    emit('calculate', `reagent${props.index}_molar_mass`);
   });
 };
 
@@ -316,7 +334,9 @@ const saveFromKetcher = async () => {
     updated[`reagent${idx}_molar_mass`] = calculateMW(smiles);
 
     emit('update:modelValue', updated);
-    nextTick(() => { emit('calculate'); });
+    nextTick(() => {
+    emit('calculate', `reagent${props.index}_molar_mass`);
+     });
   } catch (err) {
     console.error("Reagent saveFromKetcher error:", err);
   } finally {
@@ -424,6 +444,25 @@ input:disabled[value=""],
 input:disabled:not([value]) {
   opacity: 1; /* Убираем прозрачность для пустых полей */
 }
+
+/* Подсветка зафиксированного (ключевого) поля расчёта */
+.anchor-field input,
+.anchor-field input:disabled {
+  background: #f5ebe0 !important; /* Мягкий бежевый фон */
+  border-color: #c89f72 !important; /* Тёплая рамка */
+  font-weight: bold;
+  color: #333;
+}
+.anchor-field label {
+  color: #8c6239;
+  font-weight: 600;
+}
+.anchor-badge {
+  color: #c89f72;
+  margin-left: 3px;
+  font-size: 0.65rem;
+}
+
 .readonly input { background: #f9f9f9; color: #333; }
 
 /* Выделение критических параметров загрузки реактора */

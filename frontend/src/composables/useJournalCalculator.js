@@ -27,14 +27,12 @@ export function useJournalCalculator() {
       entry[`reagent${i}_concentration`] = 1.0
       entry[`reagent${i}_volume`] = null
       entry[`reagent${i}_molar_ekv`] = i === 1 ? 1.0 : null
+      entry[`reagent${i}_anchor`] = i === 1 ? 'mass' : 'molar_ekv'
     }
     return entry
   }
 
   const journalData = ref(createEmptyEntry())
-
-  // Запоминаем, что пользователь вводил последним для лимитирующего реагента ('mass' | 'moles')
-  let lastR1Input = 'mass'
 
   // --- Утилиты ---
   const toNum = (val) => {
@@ -58,6 +56,13 @@ export function useJournalCalculator() {
       return roundStr(mass / (density * concentration), 2)
     }
     return null
+  }
+
+  const resetAnchors = (d) => {
+    if (!d) return
+    for (let i = 1; i <= 5; i++) {
+      d[`reagent${i}_anchor`] = i === 1 ? 'mass' : 'molar_ekv'
+    }
   }
 
   // --- Отслеживание источника изменений ---
@@ -106,7 +111,8 @@ export function useJournalCalculator() {
 
   // --- Модули расчёта ---
   const recalcReagent1 = (d, source) => {
-    // При изменении только ekv лимитирующего реагента его масса/моли/объём не меняются
+    if (!d.reagent1_anchor) d.reagent1_anchor = 'mass'
+
     if (source === 'reagent1_molar_ekv') return
 
     const mw = toNum(d.reagent1_molar_mass)
@@ -116,6 +122,7 @@ export function useJournalCalculator() {
     const conc = toPositiveOrDefault(d.reagent1_concentration, 1.0)
 
     if (source === 'reagent1_moles') {
+      d.reagent1_anchor = 'moles'
       const nextMass = (moles > 0 && mw > 0) ? roundStr(moles * mw, 3) : null
       d.reagent1_mass = nextMass
       d.reagent1_volume = calcVolume(toNum(nextMass), dens, conc)
@@ -123,6 +130,7 @@ export function useJournalCalculator() {
     }
 
     if (source === 'reagent1_mass') {
+      d.reagent1_anchor = 'mass'
       d.reagent1_moles = (mass > 0 && mw > 0) ? roundStr(mass / mw, 4) : null
       d.reagent1_volume = calcVolume(mass, dens, conc)
       return
@@ -134,7 +142,7 @@ export function useJournalCalculator() {
     }
 
     // source === 'reagent1_molar_mass' или 'full'
-    if (lastR1Input === 'moles' && moles > 0) {
+    if (d.reagent1_anchor === 'moles' && moles > 0) {
       const nextMass = mw > 0 ? roundStr(moles * mw, 3) : null
       d.reagent1_mass = nextMass
       d.reagent1_volume = calcVolume(toNum(nextMass), dens, conc)
@@ -150,12 +158,62 @@ export function useJournalCalculator() {
     }
   }
 
-  const recalcSecondaryReagent = (d, idx, baseMoles, _source) => {
+  const recalcSecondaryReagent = (d, idx, baseMoles, source) => {
+    const anchorKey = `reagent${idx}_anchor`
+    if (!d[anchorKey]) d[anchorKey] = 'molar_ekv'
+
     const ekv = toNum(d[`reagent${idx}_molar_ekv`])
     const mw = toNum(d[`reagent${idx}_molar_mass`])
+    const mass = toNum(d[`reagent${idx}_mass`])
+    const moles = toNum(d[`reagent${idx}_moles`])
     const dens = toNum(d[`reagent${idx}_density`])
     const conc = toPositiveOrDefault(d[`reagent${idx}_concentration`], 1.0)
 
+    // 1. Изменены только плотность или концентрация
+    if (source === `reagent${idx}_density` || source === `reagent${idx}_concentration`) {
+      d[`reagent${idx}_volume`] = calcVolume(mass, dens, conc)
+      return
+    }
+
+    // Определяем режим пересчёта для этого реагента
+    let mode = d[anchorKey]
+    if (source === `reagent${idx}_molar_ekv`) {
+      mode = 'molar_ekv'
+      d[anchorKey] = 'molar_ekv'
+    } else if (source === `reagent${idx}_moles`) {
+      mode = 'moles'
+      d[anchorKey] = 'moles'
+    } else if (source === `reagent${idx}_mass`) {
+      mode = 'mass'
+      d[anchorKey] = 'mass'
+    } else if (source.startsWith('reagent1_')) {
+      // При изменении лимитирующего реагента:
+      // если ekv уже есть — масштабируем от ekv;
+      // если ekv ещё не задан, но пользователь ранее ввёл mass/moles — сохраняем их и считаем ekv
+      if (ekv > 0 || mode === 'molar_ekv') {
+        mode = 'molar_ekv'
+        d[anchorKey] = 'molar_ekv'
+      }
+    }
+
+    // 2. Расчёт в зависимости от зафиксированного (якорного) поля
+    if (mode === 'moles') {
+      const nextMass = (moles > 0 && mw > 0) ? roundStr(moles * mw, 3) : null
+      d[`reagent${idx}_mass`] = nextMass
+      d[`reagent${idx}_volume`] = calcVolume(toNum(nextMass), dens, conc)
+      d[`reagent${idx}_molar_ekv`] = (moles > 0 && baseMoles > 0) ? roundStr(moles / baseMoles, 3) : null
+      return
+    }
+
+    if (mode === 'mass') {
+      const exactMoles = (mass > 0 && mw > 0) ? (mass / mw) : null
+      d[`reagent${idx}_moles`] = exactMoles !== null ? roundStr(exactMoles, 4) : null
+      d[`reagent${idx}_volume`] = calcVolume(mass, dens, conc)
+      d[`reagent${idx}_molar_ekv`] = (exactMoles !== null && baseMoles > 0) ? roundStr(exactMoles / baseMoles, 3) : null
+      return
+    }
+
+    // mode === 'molar_ekv' (стандартный режим от эквивалентов)
     if (baseMoles > 0 && ekv > 0) {
       const molesVal = baseMoles * ekv
       d[`reagent${idx}_moles`] = roundStr(molesVal, 4)
@@ -198,9 +256,6 @@ export function useJournalCalculator() {
 
     const source = typeof sourceArg === 'string' ? sourceArg : 'full'
 
-    if (source === 'reagent1_mass') lastR1Input = 'mass'
-    else if (source === 'reagent1_moles') lastR1Input = 'moles'
-
     // 1. Реагент 1 (Лимитирующий)
     if (source === 'full' || source.startsWith('reagent1_')) {
       recalcReagent1(d, source)
@@ -234,7 +289,7 @@ export function useJournalCalculator() {
     const excludeKeys = ['product_svg', 'product_preview_svg', 'id', 'user_id', 'date_added', 'date_modified']
 
     Object.keys(source).forEach(key => {
-      if (excludeKeys.includes(key) || key.endsWith('_svg')) return
+      if (excludeKeys.includes(key) || key.endsWith('_svg') || key.endsWith('_anchor')) return
 
       const val = source[key]
       const isNumeric = key.includes('mass') || key.includes('moles') ||
@@ -257,8 +312,9 @@ export function useJournalCalculator() {
     const changedFields = detectChangedFields(newVal)
     if (changedFields.length === 0) return
 
+    // При загрузке записи из БД или сбросе формы возвращаем якоря по умолчанию
     if (changedFields.length > 1) {
-      lastR1Input = 'mass'
+      resetAnchors(newVal)
     }
 
     const source = changedFields.length === 1 ? changedFields[0] : 'full'
