@@ -33,86 +33,166 @@ export function useJournalCalculator() {
 
   const journalData = ref(createEmptyEntry())
 
-  // Функция автоматического пересчета стехиометрии
-  const calculateJournal = () => {
-    const d = journalData.value
+  // --- Утилиты ---
+  const toNum = (val) => {
+    if (val === '' || val === null || val === undefined) return null
+    const num = parseFloat(val)
+    return Number.isFinite(num) ? num : null
+  }
+
+  const toPositiveOrDefault = (val, fallback) => {
+    const num = toNum(val)
+    return num !== null && num > 0 ? num : fallback
+  }
+
+  const roundStr = (val, decimals) => {
+    if (val === null || !Number.isFinite(val)) return null
+    return val.toFixed(decimals)
+  }
+
+  const calcVolume = (mass, density, concentration) => {
+    if (mass > 0 && density > 0) {
+      return roundStr(mass / (density * concentration), 2)
+    }
+    return null
+  }
+
+  // --- Отслеживание источника изменений (защита от циклов и перезаписи ввода) ---
+  const TRACKED_KEYS = (() => {
+    const keys = [
+      'product_molar_mass',
+      'product_molar_ekv',
+      'product_praktical_mass',
+    ]
+    for (let i = 1; i <= 5; i++) {
+      keys.push(
+        `reagent${i}_molar_mass`,
+        `reagent${i}_mass`,
+        `reagent${i}_moles`,
+        `reagent${i}_density`,
+        `reagent${i}_concentration`,
+        `reagent${i}_molar_ekv`
+      )
+    }
+    return keys
+  })()
+
+  let lastSnapshot = {}
+
+  const syncSnapshot = (d) => {
     if (!d) return
-
-    // --- 1. РАСЧЕТ РЕАГЕНТА 1 (Лимитирующий) ---
-    const r1_mw = parseFloat(d.reagent1_molar_mass)
-    const r1_mass = parseFloat(d.reagent1_mass)
-    const r1_dens = parseFloat(d.reagent1_density)
-    const r1_conc = parseFloat(d.reagent1_concentration) || 1.0
-
-    if (r1_mass > 0 && r1_mw > 0) {
-      d.reagent1_moles = (r1_mass / r1_mw).toFixed(4)
-    } else {
-      d.reagent1_moles = null
+    const snap = {}
+    for (const key of TRACKED_KEYS) {
+      snap[key] = toNum(d[key])
     }
+    lastSnapshot = snap
+  }
 
-    if (r1_mass > 0 && r1_dens > 0) {
-      d.reagent1_volume = (r1_mass / (r1_dens * r1_conc)).toFixed(2)
-    }
-
-    // --- 2. БАЗОВЫЕ МОЛИ ---
-    const r1_moles = parseFloat(d.reagent1_moles)
-    const r1_ekv = parseFloat(d.reagent1_molar_ekv) || 1.0
-
-    if (r1_moles > 0 && r1_ekv > 0) {
-      const baseMoles = r1_moles / r1_ekv
-
-      // --- 3. РАСЧЕТ РЕАГЕНТОВ 2-5 ---
-      for (let i = 2; i <= 5; i++) {
-        const ekv = parseFloat(d[`reagent${i}_molar_ekv`])
-        const mw = parseFloat(d[`reagent${i}_molar_mass`])
-        const dens = parseFloat(d[`reagent${i}_density`])
-        const conc = parseFloat(d[`reagent${i}_concentration`]) || 1.0
-
-        if (ekv > 0) {
-          d[`reagent${i}_moles`] = (baseMoles * ekv).toFixed(4)
-          if (mw > 0) {
-            const massNetto = parseFloat(d[`reagent${i}_moles`]) * mw
-            d[`reagent${i}_mass`] = massNetto.toFixed(3)
-            if (dens > 0) {
-              d[`reagent${i}_volume`] = (massNetto / (dens * conc)).toFixed(2)
-            }
-          }
-        } else {
-          d[`reagent${i}_moles`] = null
-          d[`reagent${i}_mass`] = null
-          d[`reagent${i}_volume`] = null
-        }
+  const detectChangedFields = (d) => {
+    if (!d) return []
+    const changed = []
+    for (const key of TRACKED_KEYS) {
+      if (toNum(d[key]) !== lastSnapshot[key]) {
+        changed.push(key)
       }
+    }
+    return changed
+  }
 
-      // --- 4. РАСЧЕТ ПРОДУКТА (Теоретическая масса) ---
-      const prod_mw = parseFloat(d.product_molar_mass)
-      const prod_ekv = parseFloat(d.product_molar_ekv) || 1.0
+  syncSnapshot(journalData.value)
 
-      if (prod_mw > 0) {
-        d.product_theoretical_mass = (baseMoles * prod_ekv * prod_mw).toFixed(3)
+  // --- Модули расчёта ---
+  const recalcReagent1 = (d, source) => {
+    // При изменении только ekv лимитирующего реагента его масса/моли/объём не меняются
+    if (source === 'reagent1_molar_ekv') return
+
+    const mw = toNum(d.reagent1_molar_mass)
+    const mass = toNum(d.reagent1_mass)
+    const dens = toNum(d.reagent1_density)
+    const conc = toPositiveOrDefault(d.reagent1_concentration, 1.0)
+
+    // На Этапе 1 расчёт R1 всегда идёт от массы (на Этапе 2 добавим ветку для reagent1_moles)
+    if (source !== 'reagent1_density' && source !== 'reagent1_concentration') {
+      d.reagent1_moles = (mass > 0 && mw > 0) ? roundStr(mass / mw, 4) : null
+    }
+
+    d.reagent1_volume = calcVolume(mass, dens, conc)
+  }
+
+  const recalcSecondaryReagent = (d, idx, baseMoles, _source) => {
+    const ekv = toNum(d[`reagent${idx}_molar_ekv`])
+    const mw = toNum(d[`reagent${idx}_molar_mass`])
+    const dens = toNum(d[`reagent${idx}_density`])
+    const conc = toPositiveOrDefault(d[`reagent${idx}_concentration`], 1.0)
+
+    // На Этапе 1 реагенты 2-5 всегда считаются от эквивалентов (на Этапе 3 добавим ветки mass/moles)
+    if (baseMoles > 0 && ekv > 0) {
+      const molesVal = baseMoles * ekv
+      d[`reagent${idx}_moles`] = roundStr(molesVal, 4)
+
+      if (mw > 0) {
+        const massNetto = toNum(d[`reagent${idx}_moles`]) * mw
+        d[`reagent${idx}_mass`] = roundStr(massNetto, 3)
+        d[`reagent${idx}_volume`] = calcVolume(massNetto, dens, conc)
       } else {
-        d.product_theoretical_mass = null
+        d[`reagent${idx}_mass`] = null
+        d[`reagent${idx}_volume`] = null
       }
+    } else {
+      d[`reagent${idx}_moles`] = null
+      d[`reagent${idx}_mass`] = null
+      d[`reagent${idx}_volume`] = null
+    }
+  }
+
+  const recalcProduct = (d, baseMoles) => {
+    const prodMw = toNum(d.product_molar_mass)
+    const prodEkv = toPositiveOrDefault(d.product_molar_ekv, 1.0)
+    const pracMass = toNum(d.product_praktical_mass)
+
+    if (baseMoles > 0 && prodMw > 0) {
+      d.product_theoretical_mass = roundStr(baseMoles * prodEkv * prodMw, 3)
     } else {
       d.product_theoretical_mass = null
     }
 
-    // --- 5. РАСЧЕТ ПРОДУКТА (Практические моли и Выход) ---
-    const prod_mw_final = parseFloat(d.product_molar_mass)
-    const prac_mass = parseFloat(d.product_praktical_mass)
-    const theor_mass = parseFloat(d.product_theoretical_mass)
+    const theorMass = toNum(d.product_theoretical_mass)
+    d.product_moles = (pracMass > 0 && prodMw > 0) ? roundStr(pracMass / prodMw, 4) : null
+    d.product_yield_calc = (pracMass > 0 && theorMass > 0) ? roundStr((pracMass / theorMass) * 100, 1) : null
+  }
 
-    if (prac_mass > 0 && prod_mw_final > 0) {
-      d.product_moles = (prac_mass / prod_mw_final).toFixed(4)
-    } else {
-      d.product_moles = null
+  // Основная функция пересчёта стехиометрии
+  const calculateJournal = (sourceArg = 'full') => {
+    const d = journalData.value
+    if (!d) return
+
+    const source = typeof sourceArg === 'string' ? sourceArg : 'full'
+
+    // 1. Реагент 1 (Лимитирующий)
+    if (source === 'full' || source.startsWith('reagent1_')) {
+      recalcReagent1(d, source)
     }
 
-    if (prac_mass > 0 && theor_mass > 0) {
-      d.product_yield_calc = ((prac_mass / theor_mass) * 100).toFixed(1)
-    } else {
-      d.product_yield_calc = null
+    // 2. Базовые моли
+    const r1Moles = toNum(d.reagent1_moles)
+    const r1Ekv = toPositiveOrDefault(d.reagent1_molar_ekv, 1.0)
+    const baseMoles = (r1Moles > 0 && r1Ekv > 0) ? (r1Moles / r1Ekv) : null
+
+    // 3. Реагенты 2-5
+    const needAllSecondary = source === 'full' || source.startsWith('reagent1_')
+    for (let i = 2; i <= 5; i++) {
+      if (needAllSecondary || source.startsWith(`reagent${i}_`)) {
+        recalcSecondaryReagent(d, i, baseMoles, source)
+      }
     }
+
+    // 4. Продукт
+    if (needAllSecondary || source.startsWith('product_')) {
+      recalcProduct(d, baseMoles)
+    }
+
+    // Синхронизируем снимок, чтобы watcher не реагировал на поля, обновлённые самим калькулятором
+    syncSnapshot(d)
   }
 
   // Очистка полей до числовых типов перед отправкой на бэкенд
@@ -139,9 +219,16 @@ export function useJournalCalculator() {
     return cleanData
   }
 
-  // Следим за изменениями реактивов
-  watch(journalData, () => {
-    calculateJournal()
+  // Следим за изменениями и определяем точный источник триггера
+  watch(journalData, (newVal) => {
+    if (!newVal) return
+    const changedFields = detectChangedFields(newVal)
+    if (changedFields.length === 0) return
+
+    // Если изменилось ровно 1 поле — считаем от него.
+    // Если сразу много (загрузка из БД или сброс) — полный пересчёт.
+    const source = changedFields.length === 1 ? changedFields[0] : 'full'
+    calculateJournal(source)
   }, { deep: true })
 
   return {
