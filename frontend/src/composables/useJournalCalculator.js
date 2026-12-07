@@ -33,6 +33,9 @@ export function useJournalCalculator() {
 
   const journalData = ref(createEmptyEntry())
 
+  // Запоминаем, что пользователь вводил последним для лимитирующего реагента ('mass' | 'moles')
+  let lastR1Input = 'mass'
+
   // --- Утилиты ---
   const toNum = (val) => {
     if (val === '' || val === null || val === undefined) return null
@@ -57,7 +60,7 @@ export function useJournalCalculator() {
     return null
   }
 
-  // --- Отслеживание источника изменений (защита от циклов и перезаписи ввода) ---
+  // --- Отслеживание источника изменений ---
   const TRACKED_KEYS = (() => {
     const keys = [
       'product_molar_mass',
@@ -108,15 +111,43 @@ export function useJournalCalculator() {
 
     const mw = toNum(d.reagent1_molar_mass)
     const mass = toNum(d.reagent1_mass)
+    const moles = toNum(d.reagent1_moles)
     const dens = toNum(d.reagent1_density)
     const conc = toPositiveOrDefault(d.reagent1_concentration, 1.0)
 
-    // На Этапе 1 расчёт R1 всегда идёт от массы (на Этапе 2 добавим ветку для reagent1_moles)
-    if (source !== 'reagent1_density' && source !== 'reagent1_concentration') {
-      d.reagent1_moles = (mass > 0 && mw > 0) ? roundStr(mass / mw, 4) : null
+    if (source === 'reagent1_moles') {
+      const nextMass = (moles > 0 && mw > 0) ? roundStr(moles * mw, 3) : null
+      d.reagent1_mass = nextMass
+      d.reagent1_volume = calcVolume(toNum(nextMass), dens, conc)
+      return
     }
 
-    d.reagent1_volume = calcVolume(mass, dens, conc)
+    if (source === 'reagent1_mass') {
+      d.reagent1_moles = (mass > 0 && mw > 0) ? roundStr(mass / mw, 4) : null
+      d.reagent1_volume = calcVolume(mass, dens, conc)
+      return
+    }
+
+    if (source === 'reagent1_density' || source === 'reagent1_concentration') {
+      d.reagent1_volume = calcVolume(mass, dens, conc)
+      return
+    }
+
+    // source === 'reagent1_molar_mass' или 'full'
+    if (lastR1Input === 'moles' && moles > 0) {
+      const nextMass = mw > 0 ? roundStr(moles * mw, 3) : null
+      d.reagent1_mass = nextMass
+      d.reagent1_volume = calcVolume(toNum(nextMass), dens, conc)
+    } else if (mass > 0) {
+      d.reagent1_moles = mw > 0 ? roundStr(mass / mw, 4) : null
+      d.reagent1_volume = calcVolume(mass, dens, conc)
+    } else if (moles > 0) {
+      const nextMass = mw > 0 ? roundStr(moles * mw, 3) : null
+      d.reagent1_mass = nextMass
+      d.reagent1_volume = calcVolume(toNum(nextMass), dens, conc)
+    } else {
+      d.reagent1_volume = null
+    }
   }
 
   const recalcSecondaryReagent = (d, idx, baseMoles, _source) => {
@@ -125,7 +156,6 @@ export function useJournalCalculator() {
     const dens = toNum(d[`reagent${idx}_density`])
     const conc = toPositiveOrDefault(d[`reagent${idx}_concentration`], 1.0)
 
-    // На Этапе 1 реагенты 2-5 всегда считаются от эквивалентов (на Этапе 3 добавим ветки mass/moles)
     if (baseMoles > 0 && ekv > 0) {
       const molesVal = baseMoles * ekv
       d[`reagent${idx}_moles`] = roundStr(molesVal, 4)
@@ -168,6 +198,9 @@ export function useJournalCalculator() {
 
     const source = typeof sourceArg === 'string' ? sourceArg : 'full'
 
+    if (source === 'reagent1_mass') lastR1Input = 'mass'
+    else if (source === 'reagent1_moles') lastR1Input = 'moles'
+
     // 1. Реагент 1 (Лимитирующий)
     if (source === 'full' || source.startsWith('reagent1_')) {
       recalcReagent1(d, source)
@@ -191,7 +224,6 @@ export function useJournalCalculator() {
       recalcProduct(d, baseMoles)
     }
 
-    // Синхронизируем снимок, чтобы watcher не реагировал на поля, обновлённые самим калькулятором
     syncSnapshot(d)
   }
 
@@ -225,8 +257,10 @@ export function useJournalCalculator() {
     const changedFields = detectChangedFields(newVal)
     if (changedFields.length === 0) return
 
-    // Если изменилось ровно 1 поле — считаем от него.
-    // Если сразу много (загрузка из БД или сброс) — полный пересчёт.
+    if (changedFields.length > 1) {
+      lastR1Input = 'mass'
+    }
+
     const source = changedFields.length === 1 ? changedFields[0] : 'full'
     calculateJournal(source)
   }, { deep: true })

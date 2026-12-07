@@ -64,12 +64,16 @@
             step="0.001"
           >
         </div>
-
-        <div class="field-group readonly">
+        <div class="field-group" :class="{ readonly: index !== 1 }">
           <label>Moles</label>
-          <input type="number" :value="modelValue[`reagent${index}_moles`]" disabled>
+          <input
+            type="number"
+            v-model.number="modelValue[`reagent${index}_moles`]"
+            :disabled="!isEditing || index !== 1"
+            @input="$emit('update:modelValue', modelValue)"
+            step="0.0001"
+          >
         </div>
-
         <div class="field-group">
           <label>Density (g/mL)</label>
           <input
